@@ -3,6 +3,7 @@ package app.chopchop.tools;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -11,6 +12,7 @@ import android.graphics.Canvas;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.webkit.GeolocationPermissions;
@@ -25,10 +27,14 @@ import android.webkit.WebViewClient;
 import android.widget.Toast;
 import androidx.webkit.WebViewAssetLoader;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
     private static final int PERMS = 41;
+    private static final int NOTIF = 42;
     private WebView webView;
+    private boolean pendingArm;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -69,19 +75,26 @@ public class MainActivity extends Activity {
         });
 
         if (needsRuntimePerms()) {
-            requestPermissions(new String[]{
-                    Manifest.permission.CAMERA,
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-            }, PERMS);
+            requestPermissions(runtimePerms(), PERMS);
         } else {
             openApp();
         }
     }
 
+    private String[] runtimePerms() {
+        List<String> perms = new ArrayList<>();
+        perms.add(Manifest.permission.CAMERA);
+        perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        perms.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
+        return perms.toArray(new String[0]);
+    }
+
     private boolean needsRuntimePerms() {
-        return checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
-                || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED;
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return true;
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return true;
+        return Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
     }
 
     private void openApp() {
@@ -91,7 +104,12 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        openApp();
+        if (code == PERMS) openApp();
+        if ((code == PERMS || code == NOTIF) && pendingArm && canNotify()) {
+            pendingArm = false;
+            ChopService.start(this);
+            askUnrestrictedBattery();
+        }
     }
 
     @Override
@@ -103,9 +121,86 @@ public class MainActivity extends Activity {
         super.onBackPressed();
     }
 
+    private boolean canNotify() {
+        if (Build.VERSION.SDK_INT < 33) return true;
+        return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void askUnrestrictedBattery() {
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        if (power == null || power.isIgnoringBatteryOptimizations(getPackageName())) return;
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception ignored) {
+            // Origin OS may hide this dialog. The keep-alive button covers it.
+        }
+    }
+
+    private void openOriginKeepAlive() {
+        String[][] screens = {
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"},
+                {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"},
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.PurviewTabActivity"},
+                {"com.iqoo.powersaving", "com.iqoo.powersaving.fuelgauge.PowerRankActivity"},
+        };
+        for (String[] screen : screens) {
+            try {
+                Intent intent = new Intent();
+                intent.setComponent(new ComponentName(screen[0], screen[1]));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                return;
+            } catch (Exception ignored) {
+                // Try the next Origin OS screen.
+            }
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Open Settings, search Autostart, allow ChopChop", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private final class ChopBridge {
         @JavascriptInterface
         public boolean available() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean isArmed() {
+            return ChopService.wanted(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean armChop(boolean on) {
+            runOnUiThread(() -> {
+                if (!on) {
+                    pendingArm = false;
+                    ChopService.stop(MainActivity.this);
+                    return;
+                }
+                if (!canNotify()) {
+                    pendingArm = true;
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIF);
+                    }
+                    return;
+                }
+                ChopService.start(MainActivity.this);
+                askUnrestrictedBattery();
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean openKeepAlive() {
+            runOnUiThread(() -> openOriginKeepAlive());
             return true;
         }
 
