@@ -35,6 +35,8 @@ public class MainActivity extends Activity {
     private static final int NOTIF = 42;
     private WebView webView;
     private boolean pendingArm;
+    private String pendingTool;
+    private int toolTries;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -60,6 +62,11 @@ public class MainActivity extends Activity {
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 return loader.shouldInterceptRequest(request.getUrl());
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                deliverTool();
+            }
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
@@ -79,6 +86,7 @@ public class MainActivity extends Activity {
         } else {
             openApp();
         }
+        takeTool(getIntent());
     }
 
     private String[] runtimePerms() {
@@ -99,6 +107,40 @@ public class MainActivity extends Activity {
 
     private void openApp() {
         webView.loadUrl("https://appassets.androidplatform.net/index.html");
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        takeTool(intent);
+        deliverTool();
+    }
+
+    private void takeTool(Intent intent) {
+        if (intent == null) return;
+        String tool = intent.getStringExtra("tool");
+        if ("light".equals(tool) || "compass".equals(tool) || "level".equals(tool) || "lens".equals(tool)) {
+            pendingTool = tool;
+            toolTries = 0;
+        }
+    }
+
+    private void deliverTool() {
+        if (pendingTool == null || webView == null) return;
+        String tool = pendingTool;
+        webView.evaluateJavascript(
+                "(function(){var fn=window.__chopOpen;if(typeof fn==='function'){fn('" + tool + "');return true}return false})()",
+                value -> {
+                    if ("true".equals(value)) {
+                        pendingTool = null;
+                        toolTries = 0;
+                    } else if (pendingTool != null && toolTries < 12) {
+                        toolTries++;
+                        webView.postDelayed(this::deliverTool, 300);
+                    }
+                }
+        );
     }
 
     @Override
@@ -124,6 +166,19 @@ public class MainActivity extends Activity {
     private boolean canNotify() {
         if (Build.VERSION.SDK_INT < 33) return true;
         return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void askOverlay() {
+        if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this)) return;
+        try {
+            Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())
+            );
+            startActivity(intent);
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Allow ChopChop to display over other apps", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void askUnrestrictedBattery() {
@@ -194,7 +249,37 @@ public class MainActivity extends Activity {
                 }
                 ChopService.start(MainActivity.this);
                 askUnrestrictedBattery();
+                askOverlay();
             });
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setTwist(boolean on) {
+            ChopService.setTwist(MainActivity.this, on);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setBackTap(boolean on) {
+            ChopService.setBackTap(MainActivity.this, on);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setBackTarget(String target) {
+            ChopService.setBackTarget(MainActivity.this, target);
+            return true;
+        }
+
+        @JavascriptInterface
+        public String gestureConfig() {
+            return ChopService.config(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean openOverlay() {
+            runOnUiThread(() -> askOverlay());
             return true;
         }
 

@@ -22,6 +22,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 
 /**
  * Stays armed after the activity is gone. Two chops toggle the LED.
@@ -30,6 +31,9 @@ import android.os.Vibrator;
 public class ChopService extends Service implements SensorEventListener {
     static final String PREFS = "chopchop";
     static final String KEY_ARMED = "armed";
+    static final String KEY_TWIST = "twist";
+    static final String KEY_BACK = "backtap";
+    static final String KEY_TARGET = "backTarget";
     private static final int NOTE_ID = 7;
     private static final float THRESHOLD = 13f;
     private static final long WINDOW_MS = 820;
@@ -57,6 +61,17 @@ public class ChopService extends Service implements SensorEventListener {
     private long cooldownUntil;
     private final long[] recent = new long[6];
     private int recentCount;
+    private boolean twistArmed = true;
+    private final long[] twistHits = new long[2];
+    private int twistCount;
+    private boolean tapArmed = true;
+    private final long[] tapHits = new long[2];
+    private int tapCount;
+    private float spinDeg;
+    private long prefsAt;
+    private boolean twistOn = true;
+    private boolean backOn = true;
+    private String backTarget = "camera";
 
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -64,6 +79,35 @@ public class ChopService extends Service implements SensorEventListener {
 
     static boolean wanted(Context context) {
         return prefs(context).getBoolean(KEY_ARMED, false);
+    }
+
+    static void setTwist(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_TWIST, on).apply();
+    }
+
+    static void setBackTap(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_BACK, on).apply();
+    }
+
+    static void setBackTarget(Context context, String target) {
+        prefs(context).edit().putString(KEY_TARGET, cleanTarget(target)).apply();
+    }
+
+    static String config(Context context) {
+        SharedPreferences p = prefs(context);
+        return (p.getBoolean(KEY_TWIST, true) ? "1" : "0")
+                + ","
+                + (p.getBoolean(KEY_BACK, true) ? "1" : "0")
+                + ","
+                + cleanTarget(p.getString(KEY_TARGET, "camera"));
+    }
+
+    static String cleanTarget(String target) {
+        if ("torch".equals(target) || "light".equals(target) || "compass".equals(target)
+                || "level".equals(target) || "lens".equals(target)) {
+            return target;
+        }
+        return "camera";
     }
 
     static void start(Context context) {
@@ -109,6 +153,10 @@ public class ChopService extends Service implements SensorEventListener {
         if (accel != null) {
             sensors.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME, handler);
         }
+        Sensor gyro = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+        if (gyro != null) {
+            sensors.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME, handler);
+        }
         if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
         return START_STICKY;
     }
@@ -128,6 +176,11 @@ public class ChopService extends Service implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent event) {
+        if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            onGyro(event);
+            return;
+        }
+        if (event.sensor.getType() != Sensor.TYPE_ACCELEROMETER) return;
         float x = event.values[0];
         float y = event.values[1];
         float z = event.values[2];
@@ -151,8 +204,14 @@ public class ChopService extends Service implements SensorEventListener {
         float prev = lastMag;
         lastMag = mag;
         long now = event.timestamp / 1_000_000L;
-
+        reloadPrefs(now);
+        if (Math.abs(lz) < 4f) tapArmed = true;
         if (now < cooldownUntil) return;
+
+        if (backOn && spinDeg < 160f && Math.abs(lz) > 14f && Math.abs(lz) > Math.abs(lx) && Math.abs(lz) > Math.abs(ly)) {
+            onTap(now, Math.abs(lz));
+            return;
+        }
 
         float gMag = (float) Math.hypot(Math.hypot(gx, gy), gz);
         if (gMag > 7f && mag < THRESHOLD * 0.45f && Math.abs(gz) / gMag > 0.88f) return;
@@ -169,6 +228,116 @@ public class ChopService extends Service implements SensorEventListener {
         }
 
         if (chops == 1 && now - firstChopAt > WINDOW_MS) chops = 0;
+    }
+
+    private void onGyro(SensorEvent event) {
+        float dx = (float) Math.toDegrees(event.values[0]);
+        float dy = (float) Math.toDegrees(event.values[1]);
+        float dz = (float) Math.toDegrees(event.values[2]);
+        spinDeg = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+        long now = event.timestamp / 1_000_000L;
+        reloadPrefs(now);
+        if (!twistOn || now < cooldownUntil) return;
+        float twist = Math.max(Math.abs(dy), Math.abs(dz));
+        if (twist < 90f) twistArmed = true;
+        if (!twistArmed || twist < 240f) return;
+        twistArmed = false;
+        if (twistCount == twistHits.length) {
+            twistHits[0] = twistHits[1];
+            twistCount = 1;
+        }
+        twistHits[twistCount++] = now;
+        int keep = 0;
+        for (int i = 0; i < twistCount; i++) {
+            if (now - twistHits[i] < 1100) twistHits[keep++] = twistHits[i];
+        }
+        twistCount = keep;
+        if (twistCount >= 2) {
+            twistCount = 0;
+            chops = 0;
+            cooldownUntil = now + 800;
+            launch("camera");
+        }
+    }
+
+    private void onTap(long now, float z) {
+        if (!tapArmed || z < 14f) return;
+        tapArmed = false;
+        if (tapCount == tapHits.length) {
+            tapHits[0] = tapHits[1];
+            tapCount = 1;
+        }
+        tapHits[tapCount++] = now;
+        int keep = 0;
+        for (int i = 0; i < tapCount; i++) {
+            if (now - tapHits[i] < 520) tapHits[keep++] = tapHits[i];
+        }
+        tapCount = keep;
+        if (tapCount >= 2) {
+            tapCount = 0;
+            chops = 0;
+            cooldownUntil = now + 600;
+            if ("torch".equals(backTarget)) toggleTorch();
+            else launch(backTarget);
+        }
+    }
+
+    private void reloadPrefs(long now) {
+        if (now - prefsAt < 1000) return;
+        prefsAt = now;
+        SharedPreferences p = prefs(this);
+        twistOn = p.getBoolean(KEY_TWIST, true);
+        backOn = p.getBoolean(KEY_BACK, true);
+        backTarget = cleanTarget(p.getString(KEY_TARGET, "camera"));
+    }
+
+    private void launch(String action) {
+        buzz(18);
+        Intent intent = new Intent(this, GestureActivity.class);
+        intent.putExtra("action", action);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        boolean opened = false;
+        try {
+            startActivity(intent);
+            opened = true;
+        } catch (Exception ignored) {
+            opened = false;
+        }
+        if (opened && Settings.canDrawOverlays(this)) return;
+        PendingIntent open = PendingIntent.getActivity(
+                this,
+                3,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null && nm.getNotificationChannel("chop-gesture") == null) {
+            NotificationChannel channel = new NotificationChannel(
+                    "chop-gesture",
+                    "Gesture launch",
+                    NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("Opens the camera or a tool after a twist or back tap.");
+            nm.createNotificationChannel(channel);
+        }
+        String title = "camera".equals(action) ? "Twist — open camera" : "Back tap";
+        Notification note = new Notification.Builder(this, "chop-gesture")
+                .setSmallIcon(R.drawable.ic_stat_torch)
+                .setContentTitle(title)
+                .setContentText("Tap to open. Allow popups to skip this.")
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setContentIntent(open)
+                .setFullScreenIntent(open, true)
+                .build();
+        if (nm != null) nm.notify(8, note);
+    }
+
+    private void buzz(int ms) {
+        Vibrator vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        if (vibrator != null && vibrator.hasVibrator()) {
+            vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+        }
     }
 
     @Override
@@ -264,7 +433,7 @@ public class ChopService extends Service implements SensorEventListener {
         Notification note = new Notification.Builder(this, "chop-armed")
                 .setSmallIcon(R.drawable.ic_stat_torch)
                 .setContentTitle("Chop is armed")
-                .setContentText("Two chops toggle the flashlight. App can stay closed.")
+                .setContentText("Chop, twist, and back tap stay on with the app closed.")
                 .setOngoing(true)
                 .setContentIntent(content)
                 .addAction(new Notification.Action.Builder(null, "Stop", stopPi).build())

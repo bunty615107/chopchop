@@ -1,11 +1,19 @@
 # ChopChop
 
-Double-chop flashlight for the vivo X200T. Version 1.2.0 keeps a native sensor service running after you leave the app, so two chops toggle the LED without opening ChopChop.
+Gestures for the vivo X200T, including while the app is closed. Version 1.3.0.
+
+- Two chops toggle the flashlight.
+- Two wrist twists open the camera.
+- Two taps on the back open Camera, Light, Compass, Level, or Lens.
 
 ## Install
 
-Download [ChopChop.apk](ChopChop.apk). Allow installs from this source.
+Download [ChopChop.apk](ChopChop.apk).
 
-On the Light screen, tap **Arm chop without opening the app**. Accept the battery prompt, then tap **Allow autostart on Origin OS** and turn ChopChop on. Leave the "Chop is armed" notification in place. Origin OS will freeze the gesture if Autostart is off.
+1. Tap **Arm gestures without opening the app**.
+2. Allow notifications, unrestricted battery, **Autostart**, and **Allow popups**.
+3. Leave the **Chop is armed** notification up.
+
+Without the popup permission, a twist or back tap shows a notification you tap once. Origin OS will not run these if Autostart is off.
 
 Package: `app.chopchop.tools`
