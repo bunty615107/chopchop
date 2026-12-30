@@ -33,6 +33,9 @@ import java.util.List;
 public class MainActivity extends Activity {
     private static final int PERMS = 41;
     private static final int NOTIF = 42;
+    private static final int STORAGE = 43;
+    private static final String APP_HOST = "appassets.androidplatform.net";
+    private static final String APP_ORIGIN = "https://appassets.androidplatform.net";
     private WebView webView;
     private boolean pendingArm;
     private String pendingTool;
@@ -48,9 +51,10 @@ public class MainActivity extends Activity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
-        settings.setDatabaseEnabled(true);
         settings.setGeolocationEnabled(true);
         settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         webView.addJavascriptInterface(new ChopBridge(), "ChopNative");
 
         WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
@@ -64,6 +68,14 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (isAppUri(uri)) return false;
+                openExternal(uri);
+                return true;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 deliverTool();
             }
@@ -72,19 +84,25 @@ public class MainActivity extends Activity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> request.grant(request.getResources()));
+                runOnUiThread(() -> {
+                    if (request.getOrigin() != null && isAppUri(request.getOrigin())) {
+                        request.grant(filterWebPermissions(request.getResources()));
+                    } else {
+                        request.deny();
+                    }
+                });
             }
 
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
-                callback.invoke(origin, true, false);
+                boolean allow = origin != null && origin.startsWith(APP_ORIGIN);
+                callback.invoke(origin, allow, false);
             }
         });
 
+        openApp();
         if (needsRuntimePerms()) {
             requestPermissions(runtimePerms(), PERMS);
-        } else {
-            openApp();
         }
         takeTool(getIntent());
     }
@@ -95,18 +113,26 @@ public class MainActivity extends Activity {
         perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
         perms.add(Manifest.permission.ACCESS_COARSE_LOCATION);
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
+        if (Build.VERSION.SDK_INT < 29) perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         return perms.toArray(new String[0]);
     }
 
     private boolean needsRuntimePerms() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return true;
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return true;
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
         return Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
     }
 
     private void openApp() {
-        webView.loadUrl("https://appassets.androidplatform.net/index.html");
+        webView.loadUrl(APP_ORIGIN + "/index.html");
     }
 
     @Override
@@ -120,6 +146,7 @@ public class MainActivity extends Activity {
     private void takeTool(Intent intent) {
         if (intent == null) return;
         String tool = intent.getStringExtra("tool");
+        if ("torch".equals(tool)) tool = "light";
         if ("light".equals(tool) || "compass".equals(tool) || "level".equals(tool) || "lens".equals(tool)) {
             pendingTool = tool;
             toolTries = 0;
@@ -146,11 +173,15 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code == PERMS) openApp();
         if ((code == PERMS || code == NOTIF) && pendingArm && canNotify()) {
             pendingArm = false;
             ChopService.start(this);
             askUnrestrictedBattery();
+            askOverlay();
+        }
+        if (code == STORAGE && pendingShot) {
+            pendingShot = false;
+            captureShot();
         }
     }
 
@@ -166,6 +197,34 @@ public class MainActivity extends Activity {
     private boolean canNotify() {
         if (Build.VERSION.SDK_INT < 33) return true;
         return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isAppUri(Uri uri) {
+        return uri != null
+                && "https".equals(uri.getScheme())
+                && APP_HOST.equals(uri.getHost());
+    }
+
+    private String[] filterWebPermissions(String[] resources) {
+        List<String> allowed = new ArrayList<>();
+        if (resources == null) return new String[0];
+        for (String resource : resources) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)
+                    || PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+                allowed.add(resource);
+            }
+        }
+        return allowed.toArray(new String[0]);
+    }
+
+    private void openExternal(Uri uri) {
+        if (uri == null) return;
+        String scheme = uri.getScheme();
+        if (!"https".equals(scheme) && !"http".equals(scheme) && !"geo".equals(scheme)) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (Exception ignored) {
+        }
     }
 
     private void askOverlay() {
@@ -221,6 +280,49 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean pendingShot;
+
+    private void captureShot() {
+        if (webView == null || webView.getWidth() < 2 || webView.getHeight() < 2) return;
+        if (Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            pendingShot = true;
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, STORAGE);
+            return;
+        }
+        Bitmap bitmap = Bitmap.createBitmap(webView.getWidth(), webView.getHeight(), Bitmap.Config.ARGB_8888);
+        webView.draw(new Canvas(bitmap));
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Images.Media.DISPLAY_NAME, "chopchop-" + System.currentTimeMillis() + ".png");
+        values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+        if (Build.VERSION.SDK_INT >= 29) {
+            values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ChopChop");
+            values.put(MediaStore.Images.Media.IS_PENDING, 1);
+        }
+        Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+        if (uri == null) {
+            bitmap.recycle();
+            return;
+        }
+        try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) {
+                getContentResolver().delete(uri, null, null);
+                return;
+            }
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear();
+                values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, values, null, null);
+            }
+            Toast.makeText(MainActivity.this, "Saved to Pictures", Toast.LENGTH_SHORT).show();
+        } catch (Exception ignored) {
+            getContentResolver().delete(uri, null, null);
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
     private final class ChopBridge {
         @JavascriptInterface
         public boolean available() {
@@ -251,7 +353,7 @@ public class MainActivity extends Activity {
                 askUnrestrictedBattery();
                 askOverlay();
             });
-            return true;
+            return on ? canNotify() : true;
         }
 
         @JavascriptInterface
@@ -269,6 +371,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean setBackTarget(String target) {
             ChopService.setBackTarget(MainActivity.this, target);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setTripleSos(boolean on) {
+            ChopService.setTripleSos(MainActivity.this, on);
             return true;
         }
 
@@ -314,34 +422,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean screenshot() {
-            runOnUiThread(() -> {
-                if (webView.getWidth() < 2 || webView.getHeight() < 2) return;
-                Bitmap bitmap = Bitmap.createBitmap(webView.getWidth(), webView.getHeight(), Bitmap.Config.ARGB_8888);
-                webView.draw(new Canvas(bitmap));
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Images.Media.DISPLAY_NAME, "chopchop-" + System.currentTimeMillis() + ".png");
-                values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-                if (Build.VERSION.SDK_INT >= 29) {
-                    values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ChopChop");
-                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
-                }
-                Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) return;
-                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                    if (out == null) return;
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        values.clear();
-                        values.put(MediaStore.Images.Media.IS_PENDING, 0);
-                        getContentResolver().update(uri, values, null, null);
-                    }
-                    Toast.makeText(MainActivity.this, "Saved to Pictures", Toast.LENGTH_SHORT).show();
-                } catch (Exception ignored) {
-                    getContentResolver().delete(uri, null, null);
-                } finally {
-                    bitmap.recycle();
-                }
-            });
+            runOnUiThread(() -> captureShot());
             return true;
         }
     }
