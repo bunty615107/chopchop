@@ -22,6 +22,7 @@ public class GestureActivity extends Activity {
             );
         }
         String action = getIntent().getStringExtra("action");
+        if ("torch".equals(action)) action = "light";
         if ("camera".equals(action)) {
             Intent camera = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
             camera.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

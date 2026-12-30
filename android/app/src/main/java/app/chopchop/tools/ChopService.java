@@ -26,52 +26,62 @@ import android.provider.Settings;
 
 /**
  * Stays armed after the activity is gone. Two chops toggle the LED.
- * Origin OS can still freeze this unless Autostart and unrestricted battery are allowed.
+ * A third chop fires SOS. Origin OS can still freeze this unless Autostart
+ * and unrestricted battery are allowed.
  */
-public class ChopService extends Service implements SensorEventListener {
-    static final String PREFS = "chopchop";
-    static final String KEY_ARMED = "armed";
-    static final String KEY_TWIST = "twist";
-    static final String KEY_BACK = "backtap";
-    static final String KEY_TARGET = "backTarget";
+public class ChopService extends Service implements SensorEventListener, GestureEngine.Listener {
+    static final String PREFS = GestureConfig.PREFS;
+    static final String KEY_ARMED = GestureConfig.KEY_ARMED;
+    static final String KEY_TWIST = GestureConfig.KEY_TWIST;
+    static final String KEY_BACK = GestureConfig.KEY_BACK;
+    static final String KEY_TARGET = GestureConfig.KEY_TARGET;
+    static final String KEY_SOS = GestureConfig.KEY_SOS;
     private static final int NOTE_ID = 7;
-    private static final float THRESHOLD = 13f;
-    private static final long WINDOW_MS = 820;
-    private static final long MIN_GAP_MS = 150;
-    private static final long COOLDOWN_MS = 480;
-    private static final float LP = 0.42f;
+    private static final long WAKE_MS = 10 * 60 * 1000L;
+    private static final long AUTO_OFF_MS = 5 * 60 * 1000L;
+    private static final long SOS_UNIT_MS = 180;
 
     private SensorManager sensors;
     private PowerManager.WakeLock wakeLock;
     private CameraManager camera;
+    private CameraManager.TorchCallback torchCallback;
     private String cameraId;
     private boolean torchOn;
     private final Handler handler = new Handler(Looper.getMainLooper());
-
-    private float gx;
-    private float gy;
-    private float gz;
-    private boolean gravityReady;
-    private float filt;
-    private float lastMag;
-    private boolean rising;
-    private int chops;
-    private long firstChopAt;
-    private long lastPeakAt;
-    private long cooldownUntil;
-    private final long[] recent = new long[6];
-    private int recentCount;
-    private boolean twistArmed = true;
-    private final long[] twistHits = new long[2];
-    private int twistCount;
-    private boolean tapArmed = true;
-    private final long[] tapHits = new long[2];
-    private int tapCount;
-    private float spinDeg;
+    private final GestureEngine engine = new GestureEngine(this);
     private long prefsAt;
     private boolean twistOn = true;
     private boolean backOn = true;
-    private String backTarget = "camera";
+    private boolean tripleSos = true;
+    private String backTarget = GestureConfig.DEFAULT_TARGET;
+    private boolean sensorsRegistered;
+    private int sosStep = -1;
+
+    private final Runnable pairFlush = new Runnable() {
+        @Override
+        public void run() {
+            engine.flushPair(android.os.SystemClock.elapsedRealtime());
+        }
+    };
+    private final Runnable autoOff = new Runnable() {
+        @Override
+        public void run() {
+            if (torchOn) setTorch(false);
+        }
+    };
+    private final Runnable sosTick = new Runnable() {
+        @Override
+        public void run() {
+            runSosStep();
+        }
+    };
+    private final Runnable wakeRefresh = new Runnable() {
+        @Override
+        public void run() {
+            holdWakeLock();
+            handler.postDelayed(this, WAKE_MS / 2);
+        }
+    };
 
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -90,30 +100,31 @@ public class ChopService extends Service implements SensorEventListener {
     }
 
     static void setBackTarget(Context context, String target) {
-        prefs(context).edit().putString(KEY_TARGET, cleanTarget(target)).apply();
+        prefs(context).edit().putString(KEY_TARGET, GestureConfig.cleanTarget(target)).apply();
+    }
+
+    static void setTripleSos(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_SOS, on).apply();
     }
 
     static String config(Context context) {
         SharedPreferences p = prefs(context);
-        return (p.getBoolean(KEY_TWIST, true) ? "1" : "0")
-                + ","
-                + (p.getBoolean(KEY_BACK, true) ? "1" : "0")
-                + ","
-                + cleanTarget(p.getString(KEY_TARGET, "camera"));
+        return GestureConfig.encode(
+                p.getBoolean(KEY_TWIST, true),
+                p.getBoolean(KEY_BACK, true),
+                p.getString(KEY_TARGET, GestureConfig.DEFAULT_TARGET)
+        );
     }
 
     static String cleanTarget(String target) {
-        if ("torch".equals(target) || "light".equals(target) || "compass".equals(target)
-                || "level".equals(target) || "lens".equals(target)) {
-            return target;
-        }
-        return "camera";
+        return GestureConfig.cleanTarget(target);
     }
 
     static void start(Context context) {
         prefs(context).edit().putBoolean(KEY_ARMED, true).apply();
         Intent intent = new Intent(context, ChopService.class);
-        context.startForegroundService(intent);
+        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
+        else context.startService(intent);
     }
 
     static void stop(Context context) {
@@ -128,12 +139,13 @@ public class ChopService extends Service implements SensorEventListener {
         camera = (CameraManager) getSystemService(CAMERA_SERVICE);
         cameraId = findFlash();
         if (camera != null) {
-            camera.registerTorchCallback(new CameraManager.TorchCallback() {
+            torchCallback = new CameraManager.TorchCallback() {
                 @Override
                 public void onTorchModeChanged(String id, boolean enabled) {
-                    if (id.equals(cameraId)) torchOn = enabled;
+                    if (cameraId != null && cameraId.equals(id)) torchOn = enabled;
                 }
-            }, handler);
+            };
+            camera.registerTorchCallback(torchCallback, handler);
         }
         PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
         if (power != null) {
@@ -144,26 +156,34 @@ public class ChopService extends Service implements SensorEventListener {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        promote();
         if (intent != null && "stop".equals(intent.getAction())) {
-            stop(this);
+            prefs(this).edit().putBoolean(KEY_ARMED, false).apply();
+            stopSelf();
             return START_NOT_STICKY;
         }
-        promote();
-        Sensor accel = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
-        if (accel != null) {
-            sensors.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME, handler);
+        if (!wanted(this)) {
+            stopSelf();
+            return START_NOT_STICKY;
         }
-        Sensor gyro = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
-        if (gyro != null) {
-            sensors.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME, handler);
-        }
-        if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+        registerSensors();
+        holdWakeLock();
+        handler.removeCallbacks(wakeRefresh);
+        handler.postDelayed(wakeRefresh, WAKE_MS / 2);
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        sensors.unregisterListener(this);
+        handler.removeCallbacksAndMessages(null);
+        stopSos();
+        unregisterSensors();
+        if (camera != null && torchCallback != null) {
+            try {
+                camera.unregisterTorchCallback(torchCallback);
+            } catch (Exception ignored) {
+            }
+        }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
@@ -176,110 +196,73 @@ public class ChopService extends Service implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent event) {
+        long now = event.timestamp / 1_000_000L;
+        reloadPrefs(now);
         if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
-            onGyro(event);
+            engine.onGyro(
+                    now,
+                    (float) Math.toDegrees(event.values[0]),
+                    (float) Math.toDegrees(event.values[1]),
+                    (float) Math.toDegrees(event.values[2])
+            );
             return;
         }
         if (event.sensor.getType() != Sensor.TYPE_ACCELEROMETER) return;
-        float x = event.values[0];
-        float y = event.values[1];
-        float z = event.values[2];
-        if (!gravityReady) {
-            gx = x;
-            gy = y;
-            gz = z;
-            gravityReady = true;
-            return;
-        }
-        float a = 0.86f;
-        gx = a * gx + (1f - a) * x;
-        gy = a * gy + (1f - a) * y;
-        gz = a * gz + (1f - a) * z;
-        float lx = x - gx;
-        float ly = y - gy;
-        float lz = z - gz;
-        float raw = (float) Math.hypot(Math.hypot(lx, ly), lz);
-        filt = filt == 0f ? raw : LP * filt + (1f - LP) * raw;
-        float mag = filt;
-        float prev = lastMag;
-        lastMag = mag;
-        long now = event.timestamp / 1_000_000L;
-        reloadPrefs(now);
-        if (Math.abs(lz) < 4f) tapArmed = true;
-        if (now < cooldownUntil) return;
-
-        if (backOn && spinDeg < 160f && Math.abs(lz) > 14f && Math.abs(lz) > Math.abs(lx) && Math.abs(lz) > Math.abs(ly)) {
-            onTap(now, Math.abs(lz));
-            return;
-        }
-
-        float gMag = (float) Math.hypot(Math.hypot(gx, gy), gz);
-        if (gMag > 7f && mag < THRESHOLD * 0.45f && Math.abs(gz) / gMag > 0.88f) return;
-        if (gz < -7.2f && mag < THRESHOLD * 0.7f) return;
-
-        boolean candidate = mag > THRESHOLD;
-        if (candidate && mag >= prev * 0.98f) rising = true;
-        boolean falling = rising && mag < prev * 0.9f;
-        if (candidate && (falling || mag > THRESHOLD * 1.32f)) {
-            rising = false;
-            onPeak(now);
-        } else if (!candidate) {
-            rising = false;
-        }
-
-        if (chops == 1 && now - firstChopAt > WINDOW_MS) chops = 0;
+        engine.onAccel(now, event.values[0], event.values[1], event.values[2]);
+        handler.removeCallbacks(pairFlush);
+        handler.postDelayed(pairFlush, GestureEngine.PAIR_WAIT_MS + 30);
     }
 
-    private void onGyro(SensorEvent event) {
-        float dx = (float) Math.toDegrees(event.values[0]);
-        float dy = (float) Math.toDegrees(event.values[1]);
-        float dz = (float) Math.toDegrees(event.values[2]);
-        spinDeg = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
-        long now = event.timestamp / 1_000_000L;
-        reloadPrefs(now);
-        if (!twistOn || now < cooldownUntil) return;
-        float twist = Math.max(Math.abs(dy), Math.abs(dz));
-        if (twist < 90f) twistArmed = true;
-        if (!twistArmed || twist < 240f) return;
-        twistArmed = false;
-        if (twistCount == twistHits.length) {
-            twistHits[0] = twistHits[1];
-            twistCount = 1;
+    @Override
+    public void onPair() {
+        handler.removeCallbacks(pairFlush);
+        stopSos();
+        toggleTorch();
+    }
+
+    @Override
+    public void onTriple() {
+        handler.removeCallbacks(pairFlush);
+        handler.removeCallbacks(autoOff);
+        startSos();
+    }
+
+    @Override
+    public void onTwist() {
+        launch("camera");
+    }
+
+    @Override
+    public void onBackTap() {
+        if ("torch".equals(backTarget)) toggleTorch();
+        else launch(backTarget);
+    }
+
+    private void registerSensors() {
+        if (sensors == null) return;
+        sensors.unregisterListener(this);
+        Sensor accel = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (accel != null) {
+            sensors.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME, handler);
         }
-        twistHits[twistCount++] = now;
-        int keep = 0;
-        for (int i = 0; i < twistCount; i++) {
-            if (now - twistHits[i] < 1100) twistHits[keep++] = twistHits[i];
+        Sensor gyro = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+        if (gyro != null) {
+            sensors.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME, handler);
         }
-        twistCount = keep;
-        if (twistCount >= 2) {
-            twistCount = 0;
-            chops = 0;
-            cooldownUntil = now + 800;
-            launch("camera");
+        sensorsRegistered = true;
+    }
+
+    private void unregisterSensors() {
+        if (sensors != null && sensorsRegistered) {
+            sensors.unregisterListener(this);
+            sensorsRegistered = false;
         }
     }
 
-    private void onTap(long now, float z) {
-        if (!tapArmed || z < 14f) return;
-        tapArmed = false;
-        if (tapCount == tapHits.length) {
-            tapHits[0] = tapHits[1];
-            tapCount = 1;
-        }
-        tapHits[tapCount++] = now;
-        int keep = 0;
-        for (int i = 0; i < tapCount; i++) {
-            if (now - tapHits[i] < 520) tapHits[keep++] = tapHits[i];
-        }
-        tapCount = keep;
-        if (tapCount >= 2) {
-            tapCount = 0;
-            chops = 0;
-            cooldownUntil = now + 600;
-            if ("torch".equals(backTarget)) toggleTorch();
-            else launch(backTarget);
-        }
+    private void holdWakeLock() {
+        if (wakeLock == null) return;
+        if (wakeLock.isHeld()) wakeLock.release();
+        wakeLock.acquire(WAKE_MS);
     }
 
     private void reloadPrefs(long now) {
@@ -288,7 +271,13 @@ public class ChopService extends Service implements SensorEventListener {
         SharedPreferences p = prefs(this);
         twistOn = p.getBoolean(KEY_TWIST, true);
         backOn = p.getBoolean(KEY_BACK, true);
-        backTarget = cleanTarget(p.getString(KEY_TARGET, "camera"));
+        tripleSos = p.getBoolean(KEY_SOS, true);
+        backTarget = cleanTarget(p.getString(KEY_TARGET, GestureConfig.DEFAULT_TARGET));
+        engine.setTwistOn(twistOn);
+        engine.setBackOn(backOn);
+        engine.setTripleSos(tripleSos);
+        handler.removeCallbacks(pairFlush);
+        handler.postDelayed(pairFlush, GestureEngine.PAIR_WAIT_MS + 20);
     }
 
     private void launch(String action) {
@@ -344,71 +333,75 @@ public class ChopService extends Service implements SensorEventListener {
     public void onAccuracyChanged(Sensor sensor, int accuracy) {
     }
 
-    private void onPeak(long now) {
-        if (now - lastPeakAt < MIN_GAP_MS) return;
-        pushRecent(now);
-        if (recentCount >= 5) return;
-        if (regularWalk()) return;
-        lastPeakAt = now;
-        if (chops == 0 || now - firstChopAt > WINDOW_MS) {
-            chops = 1;
-            firstChopAt = now;
-            return;
-        }
-        chops = 0;
-        firstChopAt = 0;
-        cooldownUntil = now + COOLDOWN_MS;
-        toggleTorch();
-    }
-
-    private void pushRecent(long now) {
-        if (recentCount == recent.length) {
-            System.arraycopy(recent, 1, recent, 0, recent.length - 1);
-            recentCount--;
-        }
-        recent[recentCount++] = now;
-        int keep = 0;
-        for (int i = 0; i < recentCount; i++) {
-            if (now - recent[i] < 1400) recent[keep++] = recent[i];
-        }
-        recentCount = keep;
-    }
-
-    private boolean regularWalk() {
-        if (recentCount < 4) return false;
-        for (int i = 1; i < recentCount; i++) {
-            long gap = recent[i] - recent[i - 1];
-            if (gap <= 280 || gap >= 720) return false;
-        }
-        return true;
-    }
-
     private void toggleTorch() {
+        setTorch(!torchOn);
+    }
+
+    private void setTorch(boolean on) {
+        setTorch(on, true);
+    }
+
+    private void setTorch(boolean on, boolean haptic) {
         if (camera == null || cameraId == null) return;
-        boolean next = !torchOn;
         try {
-            camera.setTorchMode(cameraId, next);
-            torchOn = next;
+            camera.setTorchMode(cameraId, on);
+            torchOn = on;
         } catch (Exception ignored) {
             return;
         }
-        Vibrator vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
-        if (vibrator != null && vibrator.hasVibrator()) {
-            vibrator.vibrate(VibrationEffect.createOneShot(next ? 28 : 12, VibrationEffect.DEFAULT_AMPLITUDE));
-        }
+        handler.removeCallbacks(autoOff);
+        if (on && sosStep < 0) handler.postDelayed(autoOff, AUTO_OFF_MS);
+        if (haptic) buzz(on ? 28 : 12);
+    }
+
+    private void startSos() {
+        stopSos();
+        sosStep = 0;
+        buzz(18);
+        runSosStep();
+    }
+
+    private void stopSos() {
+        sosStep = -1;
+        handler.removeCallbacks(sosTick);
+    }
+
+    private void runSosStep() {
+        if (sosStep < 0) return;
+        // ... --- ...  with short gaps; 9 marks, then a longer gap, then loop.
+        boolean[] on = {
+                true, false, true, false, true, false,
+                true, false, true, false, true, false,
+                true, false, true, false, true, false
+        };
+        int[] dur = {
+                1, 1, 1, 1, 1, 3,
+                3, 1, 3, 1, 3, 3,
+                1, 1, 1, 1, 1, 7
+        };
+        if (sosStep >= on.length) sosStep = 0;
+        setTorch(on[sosStep], false);
+        long wait = dur[sosStep] * SOS_UNIT_MS;
+        sosStep++;
+        handler.postDelayed(sosTick, wait);
     }
 
     private String findFlash() {
         if (camera == null) return null;
+        String fallback = null;
         try {
             for (String id : camera.getCameraIdList()) {
-                Boolean flash = camera.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-                if (Boolean.TRUE.equals(flash)) return id;
+                CameraCharacteristics chars = camera.getCameraCharacteristics(id);
+                Boolean flash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                if (!Boolean.TRUE.equals(flash)) continue;
+                Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
+                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) return id;
+                if (fallback == null) fallback = id;
             }
         } catch (Exception ignored) {
-            return null;
+            return fallback;
         }
-        return null;
+        return fallback;
     }
 
     private void promote() {
@@ -427,9 +420,16 @@ public class ChopService extends Service implements SensorEventListener {
                 this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
         );
         Intent stop = new Intent(this, ChopService.class).setAction("stop");
-        PendingIntent stopPi = PendingIntent.getService(
-                this, 1, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
-        );
+        PendingIntent stopPi;
+        if (Build.VERSION.SDK_INT >= 26) {
+            stopPi = PendingIntent.getForegroundService(
+                    this, 1, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+            );
+        } else {
+            stopPi = PendingIntent.getService(
+                    this, 1, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+            );
+        }
         Notification note = new Notification.Builder(this, "chop-armed")
                 .setSmallIcon(R.drawable.ic_stat_torch)
                 .setContentTitle("Chop is armed")

@@ -1,0 +1,9 @@
+{
+  "name": "ChopChop",
+  "short_name": "ChopChop",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07080a",
+  "theme_color": "#07080a",
+  "description": "Chop twice for light. Compass, level, and lens for Origin OS."
+}
